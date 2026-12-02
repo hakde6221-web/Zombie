@@ -18,7 +18,7 @@ jobs:
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: '11'
+          java-version: '17'
 
       - uses: actions/setup-python@v7
         with:
@@ -26,29 +26,57 @@ jobs:
 
       - name: Unpack
         run: |
+          set -e
           mkdir -p _p
-          unzip -q -o *.zip -d _p
+          for z in ./*.zip; do
+            [ -e "$z" ] || continue
+            if unzip -t "$z" >/dev/null 2>&1; then
+              echo "Распаковываю: $z"
+              unzip -q -o "$z" -d _p
+            else
+              echo "ВНИМАНИЕ: пропускаю повреждённый архив: $z"
+            fi
+          done
           if [ -d _p/zombie-maze ]; then
             cp -a _p/zombie-maze/. .
           else
             cp -a _p/. .
           fi
           rm -rf _p
-          ls
+          ls -la
+          test -f buildozer.spec || { echo "buildozer.spec НЕ НАЙДЕН"; exit 1; }
+          test -f main.py || { echo "main.py НЕ НАЙДЕН"; exit 1; }
+          test -f maze.py || { echo "maze.py НЕ НАЙДЕН"; exit 1; }
 
       - name: Tools
         run: |
+          set -e
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends unzip zip git patchelf autoconf automake libtool pkg-config zlib1g-dev libbz2-dev liblzma-dev libsqlite3-dev libreadline-dev libncurses-dev libgdbm-dev uuid-dev libffi-dev libssl-dev cmake python3-dev
+          sudo apt-get install -y --no-install-recommends unzip zip git patchelf autoconf automake libtool pkg-config zlib1g-dev libbz2-dev liblzma-dev libsqlite3-dev libreadline-dev libncurses-dev libgdbm-dev uuid-dev libffi-dev libssl-dev python3-dev
           python -m pip install --upgrade pip
-          pip install "cython<3.1" buildozer
+          # CMake 4.x больше не собирает старые рецепты p4a:
+          # "Compatibility with CMake < 3.5 has been removed from CMake" -> нужен 3.x
+          # Cython 3.0 ломает рецепты pygame, setuptools 71+ ломает рецепты p4a
+          pip install "cmake==3.22.4" "cython==0.29.36" "setuptools<71" buildozer
+          echo "$(python3 -c 'import sysconfig;print(sysconfig.get_path("scripts"))')" >> "$GITHUB_PATH"
+          echo "--- проверка инструментов ---"
+          cmake --version
+          cython --version
+          cmake --version | grep -q 'version 3\.' || { echo "ОШИБКА: нужен CMake 3.x, а не 4.x"; exit 1; }
 
       - name: Keystore
         run: |
+          set -e
+          PASS=maze123456
           if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
-            echo "${{ secrets.KEYSTORE_BASE64 }}" | tr -d '\n' | base64 -d > maze.keystore
+            printf '%s' "${{ secrets.KEYSTORE_BASE64 }}" | tr -d '\n\r' | base64 -d > maze.keystore 2>/dev/null || true
+          fi
+          if [ -s maze.keystore ] && keytool -list -keystore maze.keystore -storepass "$PASS" -alias maze >/dev/null 2>&1; then
+            echo "Ключ из секрета подходит (alias=maze)."
           else
-            keytool -genkeypair -v -keystore maze.keystore -alias maze -keyalg RSA -keysize 2048 -validity 10950 -storepass maze123456 -keypass maze123456 -dname "CN=Zombie Maze, O=Zombie Maze, C=RU"
+            echo "ВНИМАНИЕ: ключ из секрета не подходит (переносы строк или другой пароль) — создаю новый."
+            rm -f maze.keystore
+            keytool -genkeypair -v -keystore maze.keystore -alias maze -keyalg RSA -keysize 2048 -validity 10950 -storepass "$PASS" -keypass "$PASS" -dname "CN=Zombie Maze, O=Zombie Maze, C=RU"
           fi
 
       - name: Build
@@ -83,10 +111,17 @@ jobs:
           git push || echo "push failed"
 
       - name: Rename
-        run: cp "$(ls bin/*release*.apk | head -1)" ZombieMaze-1.0.apk
+        run: |
+          set -e
+          apk=$(ls -t bin/*release*.apk 2>/dev/null | head -1 || true)
+          [ -n "$apk" ] || apk=$(ls -t bin/*.apk 2>/dev/null | head -1 || true)
+          [ -n "$apk" ] || { echo "APK не найден"; ls -la bin; exit 1; }
+          echo "Собран: $apk"
+          cp "$apk" ZombieMaze-1.0.apk
 
       - name: Upload
         uses: actions/upload-artifact@v5
         with:
           name: ZombieMaze-1.0-apk
           path: ZombieMaze-1.0.apk
+          if-no-files-found: error
