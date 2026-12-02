@@ -1,0 +1,67 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Unpack
+        run: |
+          mkdir -p _p
+          unzip -q -o *.zip -d _p
+          if [ -d _p/zombie-maze ]; then
+            cp -a _p/zombie-maze/. .
+          else
+            cp -a _p/. .
+          fi
+          rm -rf _p
+          ls
+
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends unzip zip git autoconf automake libtool pkg-config zlib1g-dev libncurses-dev cmake libffi-dev libssl-dev python3-dev
+          python -m pip install --upgrade pip
+          pip install "cython<3.1" buildozer
+
+      - name: Keystore
+        run: |
+          if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.KEYSTORE_BASE64 }}" | tr -d '\n' | base64 -d > maze.keystore
+          else
+            keytool -genkeypair -v -keystore maze.keystore -alias maze -keyalg RSA -keysize 2048 -validity 10950 -storepass maze123456 -keypass maze123456 -dname "CN=Zombie Maze, O=Zombie Maze, C=RU"
+          fi
+
+      - name: Build
+        env:
+          P4A_RELEASE_KEYSTORE: ${{ github.workspace }}/maze.keystore
+          P4A_RELEASE_KEYALIAS: maze
+          P4A_RELEASE_KEYSTORE_PASSWD: maze123456
+          P4A_RELEASE_KEYALIAS_PASSWD: maze123456
+        run: buildozer -v android release
+
+      - name: Rename
+        run: cp "$(ls bin/*release*.apk | head -1)" ZombieMaze-1.0.apk
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZombieMaze-1.0-apk
+          path: ZombieMaze-1.0.apk
+
