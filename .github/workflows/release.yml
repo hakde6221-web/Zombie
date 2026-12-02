@@ -5,6 +5,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   apk:
     runs-on: ubuntu-latest
@@ -36,7 +39,7 @@ jobs:
       - name: Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends unzip zip git autoconf automake libtool pkg-config zlib1g-dev libncurses-dev cmake libffi-dev libssl-dev python3-dev
+          sudo apt-get install -y --no-install-recommends unzip zip git patchelf autoconf automake libtool pkg-config zlib1g-dev libbz2-dev liblzma-dev libsqlite3-dev libreadline-dev libncurses-dev libgdbm-dev uuid-dev libffi-dev libssl-dev cmake python3-dev
           python -m pip install --upgrade pip
           pip install "cython<3.1" buildozer
 
@@ -68,6 +71,16 @@ jobs:
             tail -n 150 build.log 2>/dev/null || echo "no log file"
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish log
+        if: always()
+        run: |
+          cp build.log build-error.log 2>/dev/null || echo "no build log" > build-error.log
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f build-error.log
+          git commit -m "build log" || echo "nothing to commit"
+          git push || echo "push failed"
 
       - name: Rename
         run: cp "$(ls bin/*release*.apk | head -1)" ZombieMaze-1.0.apk
