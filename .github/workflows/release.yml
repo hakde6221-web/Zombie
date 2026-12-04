@@ -120,11 +120,11 @@ jobs:
           [ -n "$apk" ] || apk=$(ls -t bin/*.apk 2>/dev/null | head -1 || true)
           [ -n "$apk" ] || { echo "APK не найден"; ls -la bin; exit 1; }
           echo "Собран: $apk"
-          cp "$apk" ZombieMaze-1.0.apk
+          cp "$apk" ZombieMaze-1.1.apk
 
       - name: Upload
         uses: actions/upload-artifact@v5
         with:
-          name: ZombieMaze-1.0-apk
-          path: ZombieMaze-1.0.apk
+          name: ZombieMaze-1.1-apk
+          path: ZombieMaze-1.1.apk
           if-no-files-found: error
