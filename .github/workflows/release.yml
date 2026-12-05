@@ -27,26 +27,32 @@ jobs:
       - name: Unpack
         run: |
           set -e
+          shopt -s nullglob
+          zips=(./*.zip)
+          shopt -u nullglob
+          if [ ${#zips[@]} -ne 1 ]; then
+            echo "::error::В репозитории должен быть ровно один zip с исходниками, найдено: ${#zips[@]}"
+            ls -la ./*.zip || true
+            exit 1
+          fi
+          unzip -t "${zips[0]}" >/dev/null
           mkdir -p _p
-          for z in ./*.zip; do
-            [ -e "$z" ] || continue
-            if unzip -t "$z" >/dev/null 2>&1; then
-              echo "Распаковываю: $z"
-              unzip -q -o "$z" -d _p
-            else
-              echo "ВНИМАНИЕ: пропускаю повреждённый архив: $z"
-            fi
-          done
+          unzip -q -o "${zips[0]}" -d _p
           if [ -d _p/zombie-maze ]; then
             cp -a _p/zombie-maze/. .
           else
             cp -a _p/. .
           fi
           rm -rf _p
+          # Архив содержит свой .github/workflows/release.yml (вариант без распаковки).
+          # Возвращаем в рабочее дерево тот workflow, который реально запущен,
+          # иначе случайный "git add -A" залил бы в репозиторий не тот файл.
+          git checkout -- .github/workflows/release.yml 2>/dev/null || true
           ls -la
           test -f buildozer.spec || { echo "buildozer.spec НЕ НАЙДЕН"; exit 1; }
           test -f main.py || { echo "main.py НЕ НАЙДЕН"; exit 1; }
           test -f maze.py || { echo "maze.py НЕ НАЙДЕН"; exit 1; }
+          test -f tools/version.py || { echo "tools/version.py НЕ НАЙДЕН"; exit 1; }
 
       - name: Tools
         run: |
@@ -68,6 +74,8 @@ jobs:
           cmake --version | grep -q 'version 3\.' || { echo "ОШИБКА: нужен CMake 3.x, а не 4.x"; exit 1; }
 
       - name: Keystore
+        env:
+          ALLOW_NEW_KEYSTORE: ${{ vars.ALLOW_NEW_KEYSTORE }}
         run: |
           set -e
           PASS=maze123456
@@ -76,11 +84,32 @@ jobs:
           fi
           if [ -s maze.keystore ] && keytool -list -keystore maze.keystore -storepass "$PASS" -alias maze >/dev/null 2>&1; then
             echo "Ключ из секрета подходит (alias=maze)."
-          else
-            echo "ВНИМАНИЕ: ключ из секрета не подходит (переносы строк или другой пароль) — создаю новый."
+          elif [ "${ALLOW_NEW_KEYSTORE:-0}" = "1" ]; then
+            echo "::warning::Секрета KEYSTORE_BASE64 нет — создан НОВЫЙ ключ. Такую сборку нельзя поставить поверх уже опубликованного приложения!"
             rm -f maze.keystore
             keytool -genkeypair -v -keystore maze.keystore -alias maze -keyalg RSA -keysize 2048 -validity 10950 -storepass "$PASS" -keypass "$PASS" -dname "CN=Zombie Maze, O=Zombie Maze, C=RU"
+          else
+            echo "::error::Нет ключа подписи: секрет KEYSTORE_BASE64 пуст или не подходит (alias=maze, пароль maze123456)."
+            echo "Приложение уже опубликовано в RuStore — с НОВЫМ ключом его нельзя обновить."
+            echo "Добавьте секрет KEYSTORE_BASE64 (ключ делает tools/make_keystore.sh)."
+            echo "Если первый релиз был подписан временным ключом — положите в секрет ИМЕННО ЕГО."
+            echo "Разово разрешить временный ключ: Settings -> Variables -> ALLOW_NEW_KEYSTORE = 1"
+            exit 1
           fi
+
+      - name: Version Code
+        run: |
+          set -e
+          # Version Code обязан быть БОЛЬШЕ, чем у предыдущей опубликованной версии,
+          # иначе RuStore отклонит загрузку. Считает его tools/version.py.
+          python3 tools/version.py bump --spec buildozer.spec --last last-version-code.txt
+          {
+            echo "### Версия сборки"
+            echo ""
+            echo '~~~'
+            python3 tools/version.py show --spec buildozer.spec --last last-version-code.txt
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build
         env:
@@ -103,28 +132,73 @@ jobs:
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Publish log
-        if: always()
-        run: |
-          cp build.log build-error.log 2>/dev/null || echo "no build log" > build-error.log
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f build-error.log
-          git commit -m "build log" || echo "nothing to commit"
-          git push || echo "push failed"
-
-      - name: Rename
+      - name: Проверить Version Code в APK
         run: |
           set -e
           apk=$(ls -t bin/*release*.apk 2>/dev/null | head -1 || true)
           [ -n "$apk" ] || apk=$(ls -t bin/*.apk 2>/dev/null | head -1 || true)
-          [ -n "$apk" ] || { echo "APK не найден"; ls -la bin; exit 1; }
+          [ -n "$apk" ] || { echo "::error::APK не найден"; ls -la bin; exit 1; }
+          want=$(python3 tools/version.py code --spec buildozer.spec)
+          aapt2=$(ls -1 "$HOME/.buildozer/android/platform/android-sdk/build-tools/"*/aapt2 2>/dev/null | sort -V | tail -1 || true)
+          if [ -z "$aapt2" ]; then
+            echo "::warning::aapt2 не найден — проверка Version Code пропущена."
+            exit 0
+          fi
+          got=$("$aapt2" dump badging "$apk" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -1)
+          echo "Ожидаемый Version Code: $want"
+          echo "Version Code в APK:     $got"
+          if [ -z "$got" ]; then
+            echo "::warning::Не удалось прочитать Version Code из манифеста — пропускаю проверку."
+            exit 0
+          fi
+          if [ "$got" != "$want" ]; then
+            echo "::error::Version Code в APK ($got) не совпадает с ожидаемым ($want) — RuStore отклонит загрузку."
+            exit 1
+          fi
+
+      - name: Rename
+        id: apk
+        run: |
+          set -e
+          apk=$(ls -t bin/*release*.apk 2>/dev/null | head -1 || true)
+          [ -n "$apk" ] || apk=$(ls -t bin/*.apk 2>/dev/null | head -1 || true)
+          [ -n "$apk" ] || { echo "::error::APK не найден"; ls -la bin; exit 1; }
           echo "Собран: $apk"
-          cp "$apk" ZombieMaze-1.1.apk
+          ver=$(python3 tools/version.py version --spec buildozer.spec)
+          vc=$(python3 tools/version.py code --spec buildozer.spec)
+          cp "$apk" "ZombieMaze-${ver}.apk"
+          echo "Файл: ZombieMaze-${ver}.apk  (Version Code ${vc})"
+          echo "name=ZombieMaze-${ver}" >> "$GITHUB_OUTPUT"
+          echo "vc=${vc}" >> "$GITHUB_OUTPUT"
 
       - name: Upload
         uses: actions/upload-artifact@v5
         with:
-          name: ZombieMaze-1.1-apk
-          path: ZombieMaze-1.1.apk
+          name: ZombieMaze-${{ steps.apk.outputs.name }}-apk
+          path: ZombieMaze-${{ steps.apk.outputs.name }}.apk
           if-no-files-found: error
+
+      - name: Сохранить лог и Version Code
+        if: always()
+        run: |
+          set -e
+          vc=""
+          if [ -f buildozer.spec ]; then
+            vc=$(python3 tools/version.py code --spec buildozer.spec 2>/dev/null || echo "")
+          fi
+          if [ -n "$vc" ]; then
+            {
+              echo "# Последний Version Code, который собирался."
+              echo "# Файл обновляет GitHub Actions после каждой сборки."
+              echo "# Следующая сборка обязана получить БОЛЬШЕЕ число, иначе RuStore"
+              echo "# отклонит загрузку: \"Version Code больше, чем у предыдущей версии\"."
+              echo "version_code=$vc"
+            } > last-version-code.txt
+          fi
+          cp build.log build-error.log 2>/dev/null || echo "no build log" > build-error.log
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f build-error.log
+          git add -f last-version-code.txt 2>/dev/null || true
+          git commit -m "build log + version code $vc [skip ci]" || echo "nothing to commit"
+          git push || echo "push failed"
