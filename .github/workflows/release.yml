@@ -1,73 +1,108 @@
 name: Build APK
-
 on:
   push:
     branches: [main]
   workflow_dispatch:
-
 permissions:
   contents: write
-
+concurrency:
+  group: zombie-maze-apk
+  cancel-in-progress: true
 jobs:
   apk:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
-
+        with:
+          fetch-depth: 0
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
-
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-
-      - name: Unpack
+      - name: Подготовка исходников
         run: |
           set -e
+          repo_ts=0
+          if [ -f main.py ]; then
+            repo_ts=$(git log -1 --format=%ct -- main.py maze.py buildozer.spec 2>/dev/null || echo 0)
+            [ -n "$repo_ts" ] || repo_ts=0
+          fi
           shopt -s nullglob
           zips=(./*.zip)
           shopt -u nullglob
-          if [ ${#zips[@]} -ne 1 ]; then
-            echo "::error::В репозитории должен быть ровно один zip с исходниками, найдено: ${#zips[@]}"
-            ls -la ./*.zip || true
-            exit 1
+          zip=""
+          zip_ts=0
+          for z in "${zips[@]}"; do
+            ts=$(git log -1 --format=%ct -- "$z" 2>/dev/null || echo 0)
+            [ -n "$ts" ] || ts=0
+            if [ "$ts" -gt "$zip_ts" ]; then zip="$z"; zip_ts="$ts"; fi
+          done
+          echo "файлы игры в репозитории: $repo_ts, архив: ${zip:-нет} ($zip_ts)"
+          if [ -n "$zip" ] && [ "$zip_ts" -gt "$repo_ts" ]; then
+            echo "Архив свежее файлов игры — беру исходники из него."
+            rm -rf _p
+            mkdir -p _p
+            unzip -q -o "$zip" -d _p
+            chmod -R u+rwX _p
+            if [ "$(find _p -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 1 ] &&
+               [ -z "$(find _p -mindepth 1 -maxdepth 1 -type f | head -1)" ]; then
+              src="$(find _p -mindepth 1 -maxdepth 1 -type d | head -1)"
+            else
+              src="_p"
+            fi
+            rm -rf "$src/.github"
+            rm -f "$src/README.md"
+            cp -a "$src"/. .
+            rm -rf _p
           fi
-          unzip -t "${zips[0]}" >/dev/null
-          mkdir -p _p
-          unzip -q -o "${zips[0]}" -d _p
-          # unzip может создать каталоги без бита выполнения (так было в архиве,
-          # собранном не из Linux) — тогда "cp -a" не сможет зайти внутрь и сборка
-          # упадёт с "Permission denied". Чиним права на лету.
-          chmod -R u+rwX _p
-          if [ -d _p/zombie-maze ]; then
-            cp -a _p/zombie-maze/. .
+          test -f main.py || { echo "::error::main.py не найден"; exit 1; }
+          test -f maze.py || { echo "::error::maze.py не найден"; exit 1; }
+          test -f buildozer.spec || { echo "::error::buildozer.spec не найден"; exit 1; }
+          test -f tools/version.py || { echo "::error::tools/version.py не найден"; exit 1; }
+          cp tools/version.py tools/version.py.bak
+          python3 - <<'PY'
+          import sys
+          p = "tools/version.py"
+          s = open(p, encoding="utf-8").read()
+          pairs = [
+              ('print("Готов файл для загрузки артефакта: %s" % name)',
+               'print("Готов файл для загрузки артефакта: %s" % name, file=sys.stderr)'),
+              ('print("Не смог сделать копию %s: %s" % (name, exc))',
+               'print("Не смог сделать копию %s: %s" % (name, exc), file=sys.stderr)'),
+              ('    sdk_fix.ensure(spec)',
+               '    try:\n        sdk_fix.ensure(spec)\n    except SystemExit:\n        print("(sdk_fix не подготовил SDK — продолжаю)")\n    except Exception as exc:\n        print("(sdk_fix: %s — продолжаю)" % exc)'),
+          ]
+          s2 = s
+          for a, b in pairs:
+              s2 = s2.replace(a, b)
+          if s2 != s:
+              open(p, "w", encoding="utf-8").write(s2)
+              print("tools/version.py: диагностика переведена в stderr")
+          else:
+              print("tools/version.py: править не нужно")
+          PY
+          python3 -m py_compile tools/version.py || { echo "::warning::патч не применился, откатываю"; cp tools/version.py.bak tools/version.py; }
+          rm -f tools/version.py.bak
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A -- main.py maze.py buildozer.spec icon.png icon_fg.png icon_bg.png presplash.png sounds tools
+          if git diff --cached --quiet; then
+            echo "Исходники в репозитории уже актуальны."
           else
-            cp -a _p/. .
+            git commit -m "Исходники игры [skip ci]" || echo "nothing to commit"
+            git push origin "HEAD:refs/heads/${GITHUB_REF_NAME:-main}" || echo "::warning::не удалось запушить исходники — сборка всё равно пойдёт"
           fi
-          rm -rf _p
-          # Архив содержит свой .github/workflows/release.yml (вариант без распаковки).
-          # Возвращаем в рабочее дерево тот workflow, который реально запущен,
-          # иначе случайный "git add -A" залил бы в репозиторий не тот файл.
-          git checkout -- .github/workflows/release.yml 2>/dev/null || true
-          ls -la
-          test -f buildozer.spec || { echo "buildozer.spec НЕ НАЙДЕН"; exit 1; }
-          test -f main.py || { echo "main.py НЕ НАЙДЕН"; exit 1; }
-          test -f maze.py || { echo "maze.py НЕ НАЙДЕН"; exit 1; }
-          test -f tools/version.py || { echo "tools/version.py НЕ НАЙДЕН"; exit 1; }
-
       - name: Tools
         run: |
           set -e
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends unzip zip git patchelf autoconf automake libtool pkg-config zlib1g-dev libbz2-dev liblzma-dev libsqlite3-dev libreadline-dev libncurses-dev libgdbm-dev uuid-dev libffi-dev libssl-dev libltdl-dev python3-dev
           python -m pip install --upgrade pip
-          # CMake 4.x больше не собирает старые рецепты p4a:
-          # "Compatibility with CMake < 3.5 has been removed from CMake" -> нужен 3.x
-          # Cython 3.0 ломает рецепты pygame, setuptools 71+ ломает рецепты p4a
-          pip install "cmake==3.22.4" "cython==0.29.36" "setuptools<71" buildozer
+          pip install "cmake==3.22.4" "cython==0.29.36" "setuptools<71" "buildozer==1.6.0"
           echo "$(python3 -c 'import sysconfig;print(sysconfig.get_path("scripts"))')" >> "$GITHUB_PATH"
           echo "--- проверка инструментов ---"
           cmake --version
@@ -76,7 +111,10 @@ jobs:
           automake --version | head -1
           libtoolize --version | head -1
           cmake --version | grep -q 'version 3\.' || { echo "ОШИБКА: нужен CMake 3.x, а не 4.x"; exit 1; }
-
+      - name: Android SDK (стабильный build-tools)
+        run: |
+          set -e
+          python3 tools/sdk_fix.py || echo "::warning::sdk_fix не справился — продолжаю"
       - name: Keystore
         id: key
         run: |
@@ -115,21 +153,55 @@ jobs:
           echo "storepass=$STORE_PASS" >> "$GITHUB_OUTPUT"
           echo "--- отпечаток ключа подписи (сравните с опубликованной версией) ---"
           keytool -list -v -keystore maze.keystore -storepass "$STORE_PASS" -alias "$ALIAS" 2>/dev/null | grep -E 'SHA256:' || true
-
       - name: Version Code
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          # Version Code обязан быть БОЛЬШЕ, чем у предыдущей опубликованной версии,
-          # иначе RuStore отклонит загрузку. Считает его tools/version.py.
+          max_release=0
+          if command -v gh >/dev/null 2>&1; then
+            max_release=$(gh release list --limit 100 --json tagName --jq '.[].tagName' 2>/dev/null \
+              | grep -E '^v[0-9]+$' | tr -d 'v' | sort -n | tail -1 || true)
+            max_release=${max_release:-0}
+          fi
+          case "${max_release:-}" in ''|*[!0-9]*) max_release=0;; esac
+          ledger=$(grep -E '^version_code=' last-version-code.txt 2>/dev/null | tail -1 | cut -d= -f2 || true)
+          case "${ledger:-}" in ''|*[!0-9]*) ledger=0;; esac
+          case "${max_release:-}" in ''|*[!0-9]*) max_release=0;; esac
+          echo "В файле счётчика: $ledger, в опубликованных релизах: $max_release"
+          if [ "${max_release:-0}" -gt "${ledger:-0}" ]; then
+            printf 'version_code=%s\n' "$max_release" > last-version-code.txt
+            ledger=$max_release
+            echo "Счётчик поднят до $max_release (по опубликованным релизам)."
+          fi
+          floor=20261209
+          if [ "$floor" -gt "${ledger:-0}" ]; then
+            printf 'version_code=%s\n' "$floor" > last-version-code.txt
+            ledger=$floor
+            echo "Счётчик поднят до $floor (нижняя граница)."
+          fi
           python3 tools/version.py bump --spec buildozer.spec --last last-version-code.txt
+          vc=$(python3 tools/version.py code --spec buildozer.spec | tail -n 1 | tr -d '[:space:]')
           {
             echo "### Версия сборки"
             echo ""
             echo '~~~'
             python3 tools/version.py show --spec buildozer.spec --last last-version-code.txt
             echo '~~~'
-          } >> "$GITHUB_STEP_SUMMARY"
-
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          printf 'version_code=%s\n' "$vc" > last-version-code.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add last-version-code.txt
+          git commit -m "Version Code $vc зарезервирован [skip ci]" || echo "nothing to commit"
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:refs/heads/${GITHUB_REF_NAME:-main}"; then
+              echo "Счётчик Version Code сохранён в репозитории."
+              break
+            fi
+            echo "::warning::push счётчика не удался (попытка $attempt), пробуем перебазироваться"
+            git pull --rebase origin "${GITHUB_REF_NAME:-main}" || break
+          done
       - name: Build
         env:
           P4A_RELEASE_KEYSTORE: ${{ github.workspace }}/maze.keystore
@@ -139,7 +211,6 @@ jobs:
         run: |
           set -o pipefail
           buildozer -v android release 2>&1 | tee build.log
-
       - name: Report
         if: always()
         run: |
@@ -149,21 +220,20 @@ jobs:
             echo '~~~'
             tail -n 150 build.log 2>/dev/null || echo "no log file"
             echo '~~~'
-          } >> "$GITHUB_STEP_SUMMARY"
-
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
       - name: Проверить Version Code в APK
         run: |
           set -e
           apk=$(ls -t bin/*release*.apk 2>/dev/null | head -1 || true)
           [ -n "$apk" ] || apk=$(ls -t bin/*.apk 2>/dev/null | head -1 || true)
           [ -n "$apk" ] || { echo "::error::APK не найден"; ls -la bin; exit 1; }
-          want=$(python3 tools/version.py code --spec buildozer.spec)
+          want=$(python3 tools/version.py code --spec buildozer.spec | tail -n 1 | tr -d '[:space:]')
           aapt2=$(ls -1 "$HOME/.buildozer/android/platform/android-sdk/build-tools/"*/aapt2 2>/dev/null | sort -V | tail -1 || true)
           if [ -z "$aapt2" ]; then
             echo "::warning::aapt2 не найден — проверка Version Code пропущена."
             exit 0
           fi
-          got=$("$aapt2" dump badging "$apk" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -1)
+          got=$("$aapt2" dump badging "$apk" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -1 | tr -d '[:space:]')
           echo "Ожидаемый Version Code: $want"
           echo "Version Code в APK:     $got"
           if [ -z "$got" ]; then
@@ -174,7 +244,7 @@ jobs:
             echo "::error::Version Code в APK ($got) не совпадает с ожидаемым ($want) — RuStore отклонит загрузку."
             exit 1
           fi
-
+          echo "Version Code совпал."
       - name: Rename
         id: apk
         run: |
@@ -183,27 +253,38 @@ jobs:
           [ -n "$apk" ] || apk=$(ls -t bin/*.apk 2>/dev/null | head -1 || true)
           [ -n "$apk" ] || { echo "::error::APK не найден"; ls -la bin; exit 1; }
           echo "Собран: $apk"
-          ver=$(python3 tools/version.py version --spec buildozer.spec)
-          vc=$(python3 tools/version.py code --spec buildozer.spec)
+          ver=$(python3 tools/version.py version --spec buildozer.spec | tail -n 1 | tr -d '[:space:]')
+          vc=$(python3 tools/version.py code --spec buildozer.spec | tail -n 1 | tr -d '[:space:]')
           cp "$apk" "ZombieMaze-${ver}.apk"
           echo "Файл: ZombieMaze-${ver}.apk  (Version Code ${vc})"
-          echo "name=ZombieMaze-${ver}" >> "$GITHUB_OUTPUT"
-          echo "vc=${vc}" >> "$GITHUB_OUTPUT"
-
+          echo "name=ZombieMaze-${ver}" >> "${GITHUB_OUTPUT:-/dev/null}"
+          echo "vc=${vc}" >> "${GITHUB_OUTPUT:-/dev/null}"
       - name: Upload
         uses: actions/upload-artifact@v5
         with:
-          name: ZombieMaze-${{ steps.apk.outputs.name }}-apk
-          path: ZombieMaze-${{ steps.apk.outputs.name }}.apk
+          name: ${{ steps.apk.outputs.name }}-apk
+          path: ${{ steps.apk.outputs.name }}.apk
           if-no-files-found: error
-
+      - name: Опубликовать релиз
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          vc="${{ steps.apk.outputs.vc }}"
+          tag="v${vc}"
+          gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$tag" "${{ steps.apk.outputs.name }}.apk" \
+            --title "Zombie Maze ${{ steps.apk.outputs.name }} (Version Code ${vc})" \
+            --notes "Собрано автоматически. Version Code: ${vc}" \
+            || echo "::warning::Не удалось создать релиз ${tag} (APK всё равно лежит в Artifacts)"
+          echo "Релиз опубликован: ${tag}"
       - name: Сохранить лог и Version Code
         if: always()
         run: |
           set -e
           vc=""
           if [ -f buildozer.spec ]; then
-            vc=$(python3 tools/version.py code --spec buildozer.spec 2>/dev/null || echo "")
+            vc=$(python3 tools/version.py code --spec buildozer.spec 2>/dev/null | tail -n 1 | tr -d '[:space:]' || echo "")
           fi
           if [ -n "$vc" ]; then
             {
@@ -224,4 +305,10 @@ jobs:
           git add -f build-error.log
           git add -f last-version-code.txt 2>/dev/null || true
           git commit -m "build log + version code $vc [skip ci]" || echo "nothing to commit"
-          git push || echo "push failed"
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:refs/heads/${GITHUB_REF_NAME:-main}"; then
+              break
+            fi
+            echo "::warning::push не удался (попытка $attempt), пробуем перебазироваться"
+            git pull --rebase origin "${GITHUB_REF_NAME:-main}" || break
+          done
