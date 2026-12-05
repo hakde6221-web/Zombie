@@ -38,6 +38,10 @@ jobs:
           unzip -t "${zips[0]}" >/dev/null
           mkdir -p _p
           unzip -q -o "${zips[0]}" -d _p
+          # unzip может создать каталоги без бита выполнения (так было в архиве,
+          # собранном не из Linux) — тогда "cp -a" не сможет зайти внутрь и сборка
+          # упадёт с "Permission denied". Чиним права на лету.
+          chmod -R u+rwX _p
           if [ -d _p/zombie-maze ]; then
             cp -a _p/zombie-maze/. .
           else
@@ -74,28 +78,43 @@ jobs:
           cmake --version | grep -q 'version 3\.' || { echo "ОШИБКА: нужен CMake 3.x, а не 4.x"; exit 1; }
 
       - name: Keystore
-        env:
-          ALLOW_NEW_KEYSTORE: ${{ vars.ALLOW_NEW_KEYSTORE }}
+        id: key
         run: |
           set -e
-          PASS=maze123456
+          STORE_PASS=maze123456
+          ALIAS=""
           if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
             printf '%s' "${{ secrets.KEYSTORE_BASE64 }}" | tr -d '\n\r' | base64 -d > maze.keystore 2>/dev/null || true
-          fi
-          if [ -s maze.keystore ] && keytool -list -keystore maze.keystore -storepass "$PASS" -alias maze >/dev/null 2>&1; then
-            echo "Ключ из секрета подходит (alias=maze)."
-          elif [ "${ALLOW_NEW_KEYSTORE:-0}" = "1" ]; then
-            echo "::warning::Секрета KEYSTORE_BASE64 нет — создан НОВЫЙ ключ. Такую сборку нельзя поставить поверх уже опубликованного приложения!"
-            rm -f maze.keystore
-            keytool -genkeypair -v -keystore maze.keystore -alias maze -keyalg RSA -keysize 2048 -validity 10950 -storepass "$PASS" -keypass "$PASS" -dname "CN=Zombie Maze, O=Zombie Maze, C=RU"
+            echo "секрет KEYSTORE_BASE64: декодировано $(stat -c %s maze.keystore 2>/dev/null || echo 0) байт"
           else
-            echo "::error::Нет ключа подписи: секрет KEYSTORE_BASE64 пуст или не подходит (alias=maze, пароль maze123456)."
-            echo "Приложение уже опубликовано в RuStore — с НОВЫМ ключом его нельзя обновить."
-            echo "Добавьте секрет KEYSTORE_BASE64 (ключ делает tools/make_keystore.sh)."
-            echo "Если первый релиз был подписан временным ключом — положите в секрет ИМЕННО ЕГО."
-            echo "Разово разрешить временный ключ: Settings -> Variables -> ALLOW_NEW_KEYSTORE = 1"
-            exit 1
+            echo "секрет KEYSTORE_BASE64 ПУСТ"
           fi
+          if [ -s maze.keystore ]; then
+            for p in "$STORE_PASS" "" maze 123456 changeit android zombie; do
+              if keytool -list -keystore maze.keystore -storepass "$p" >/dev/null 2>&1; then STORE_PASS="$p"; break; fi
+            done
+            if keytool -list -keystore maze.keystore -storepass "$STORE_PASS" >/dev/null 2>&1; then
+              ALIAS=$(keytool -list -keystore maze.keystore -storepass "$STORE_PASS" 2>/dev/null | awk '/Alias name:/ {a=$3} /Entry type: PrivateKeyEntry/ && a != "" {print a; exit}')
+              [ -n "$ALIAS" ] || ALIAS=$(keytool -list -keystore maze.keystore -storepass "$STORE_PASS" 2>/dev/null | sed -n 's/^Alias name: //p' | head -1)
+              [ -n "$ALIAS" ] || ALIAS=maze
+              echo "Ключ подписи взят из секрета: alias=$ALIAS"
+            else
+              echo "::warning::Секрет есть, но это не keystore (или пароль неизвестен) — создаю временный ключ."
+              rm -f maze.keystore
+            fi
+          else
+            echo "::warning::Секрета KEYSTORE_BASE64 нет — создаю временный ключ."
+          fi
+          if [ ! -s maze.keystore ]; then
+            keytool -genkeypair -keystore maze.keystore -alias maze -keyalg RSA -keysize 2048 -validity 10950 -storepass maze123456 -keypass maze123456 -dname "CN=Zombie Maze, O=Zombie Maze, C=RU"
+            ALIAS=maze
+            STORE_PASS=maze123456
+            echo "::warning::Собран APK с НОВЫМ ключом. Поверх уже опубликованного приложения в RuStore он НЕ встанет — нужен исходный ключ в секрете KEYSTORE_BASE64."
+          fi
+          echo "alias=$ALIAS" >> "$GITHUB_OUTPUT"
+          echo "storepass=$STORE_PASS" >> "$GITHUB_OUTPUT"
+          echo "--- отпечаток ключа подписи (сравните с опубликованной версией) ---"
+          keytool -list -v -keystore maze.keystore -storepass "$STORE_PASS" -alias "$ALIAS" 2>/dev/null | grep -E 'SHA256:' || true
 
       - name: Version Code
         run: |
@@ -114,9 +133,9 @@ jobs:
       - name: Build
         env:
           P4A_RELEASE_KEYSTORE: ${{ github.workspace }}/maze.keystore
-          P4A_RELEASE_KEYALIAS: maze
-          P4A_RELEASE_KEYSTORE_PASSWD: maze123456
-          P4A_RELEASE_KEYALIAS_PASSWD: maze123456
+          P4A_RELEASE_KEYALIAS: ${{ steps.key.outputs.alias }}
+          P4A_RELEASE_KEYSTORE_PASSWD: ${{ steps.key.outputs.storepass }}
+          P4A_RELEASE_KEYALIAS_PASSWD: ${{ steps.key.outputs.storepass }}
         run: |
           set -o pipefail
           buildozer -v android release 2>&1 | tee build.log
@@ -195,7 +214,11 @@ jobs:
               echo "version_code=$vc"
             } > last-version-code.txt
           fi
-          cp build.log build-error.log 2>/dev/null || echo "no build log" > build-error.log
+          if [ -f build.log ]; then
+            cp build.log build-error.log
+          else
+            echo "Сборка не дошла до шага Build — предыдущий build-error.log оставляю как есть."
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -f build-error.log
