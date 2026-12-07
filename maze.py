@@ -1352,6 +1352,45 @@ def drop_doors_cut_off(prepared, parent, tin, size, rows, cols):
             return prepared
         prepared = [p for k, p in enumerate(prepared) if k not in bad]
 
+def lever_on_wall(mini, row):
+    """True, если миниклетка mini строки row упирается в вертикальную
+    стену лабиринта, на которой нет лесенки — то есть на этой стене
+    можно повесить рычаг.
+
+    Проверка идёт НАПРЯМУЮ по стенам и лесенкам, БЕЗ кэша: кэш
+    миниклеток-тупиков принадлежит уровню, и в момент расстановки
+    дверей он может быть ещё не сброшен. Именно из-за этого раньше
+    рычаг мог оказаться висеть в воздухе — на миниклетке, где стены
+    нет.
+    """
+    if mini < 0 or row < 0 or row >= ROWS:
+        return False
+    if mini % MINI_PER_CELL == MINI_PER_CELL - 1:
+        # восточная стена клетки c
+        c = mini // MINI_PER_CELL
+        if c < 0 or c >= COLS:
+            return False
+        if not walls[row][c][2]:
+            return False
+        if ladders.get((row, c)) == 'right':
+            return False
+        if ladders.get((row + 1, c)) == 'right':
+            return False
+        return True
+    if mini % MINI_PER_CELL == 1:
+        # западная стена клетки c
+        c = mini // MINI_PER_CELL
+        if c < 0 or c >= COLS:
+            return False
+        if not walls[row][c][3]:
+            return False
+        if ladders.get((row, c)) == 'left':
+            return False
+        if ladders.get((row + 1, c)) == 'left':
+            return False
+        return True
+    return False
+
 def build_doors(walls, room_id, rows, cols, root, exit_path):
     """Расставляет двери лабиринта.
 
@@ -1401,6 +1440,15 @@ def build_doors(walls, room_id, rows, cols, root, exit_path):
         le = lever_place(r * COLS + c, 1,
                          LEVER_CELLS_E, LEVER_NEAR_E_DIST, LEVER_NEAR_E)
         if le is None:
+            continue
+        # ПРОВЕРКА РЫЧАГОВ НА СТЕНЕ. Каждый рычаг должен висеть на
+        # настоящей вертикальной стене текущего уровня — на
+        # миниклетке-тупике. Если миниклетка рычага оказалась без
+        # стены (рычаг висит в воздухе), дверь не ставится вовсе:
+        # вместе с ней не ставятся и её рычаги. Все прочие правила
+        # ставления дверей остаются в силе (см. «ДВЕРИ И РЫЧАГИ»).
+        if not (lever_on_wall(lw[1], lw[0] // COLS)
+                and lever_on_wall(le[1], le[0] // COLS)):
             continue
 
         # ОГРАНИЧЕНИЕ ПО ДЕКОРАТИВНЫМ ДВЕРЯМ. Рычаг двери не должен
@@ -1547,6 +1595,12 @@ def build_doors(walls, room_id, rows, cols, root, exit_path):
         # отборе кандидатов; здесь оно закреплено на самом месте сборки
         # дверей, чтобы дверь с одним рычагом не появилась никогда).
         if door_lever_on_decor(lw, le):
+            continue
+        # СТРАХОВКА (стена под рычагом): рычаг должен висеть на
+        # настоящей вертикальной стене. Если стены под ним нет, дверь
+        # не ставится — рычаг в воздухе не вешаем (см. lever_on_wall).
+        if not (lever_on_wall(lw[1], lw[0] // COLS)
+                and lever_on_wall(le[1], le[0] // COLS)):
             continue
         idx = len(doors)
         # Дверь сразу стоит в стартовом положении (см. «НАЧАЛЬНОЕ
@@ -2565,8 +2619,8 @@ CUST_MAX_STATE = {'w_farm': 4, 'w_uarm': 3, 'w_shin': 3,
 # четыре — как у остальных признаков, пятое (0.014) — по ширине как у
 # игрока, но длинное (см. CUST_FARM_LEN).
 CUST_WIDTHS = {
-    'w_farm':  (0.007, 0.014, 0.021, 0.028, 0.014),
-    'w_uarm':  (0.015, 0.030, 0.045, 0.060),
+    'w_farm':  (0.008, 0.016, 0.024, 0.032, 0.016),
+    'w_uarm':  (0.016, 0.032, 0.048, 0.064),
     'w_shin':  (0.010, 0.020, 0.030, 0.040),
     'w_thigh': (0.020, 0.040, 0.060, 0.080),
     'w_chest': (0.010, 0.020, 0.030, 0.040),
@@ -7836,6 +7890,17 @@ def build_world(rows):
     ROWS = rows
     COLS = rows * 2
     TOTAL_MINIS = COLS * MINI_PER_CELL
+
+    # ── СБРОС КЭШЕЙ УРОВНЯ (до расчётов) ──
+    # Кэш миниклеток-тупиков и кэш взаимодействий зависят от стен и
+    # лесенок ТЕКУЩЕГО уровня, поэтому он должен быть пуст ДО начала
+    # любых расчётов этого уровня.
+    # Раньше кэш сбрасывался ПОСЛЕ расчёта клеток для рычагов — и
+    # список клеток, где можно повесить рычаг, брался из ПРЕДЫДУЩЕГО
+    # уровня. Из-за этого рычаг оказывался на миниклетке, рядом с
+    # которой стены нет: висел в воздухе.
+    _DEAD_END_MINI_CACHE.clear()
+    _INTERACTION_CACHE.clear()
 
     ladders = choose_ladder_sides(walls, ROWS, COLS)
     ROOM_ID = build_rooms(walls, ROWS, COLS)
